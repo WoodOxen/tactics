@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tactics"
+version = "0.1.0.dev0"
+description = "Traffic scene replay and simulation interfaces for autonomous driving research"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Programming Language :: Python :: 3 :: Only",
+]
+
+[project.urls]
+Repository = "https://github.com/WoodOxen/tactics"
+Issues = "https://github.com/WoodOxen/tactics/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tactics", "tactics.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+tactics = ["py.typed"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
