@@ -1,7 +1,7 @@
 """Shared sensor contract and fixed or parent-relative mounting geometry."""
 
 from dataclasses import dataclass
-from typing import Protocol, TypeVar
+from typing import ClassVar, Protocol, TypeVar
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -28,6 +28,7 @@ class SensorMount:
     the world if no parent is given. Translation is in metres.
     """
 
+    requires_3d: ClassVar[bool] = True
     sensor_id: str
     pose: ArrayLike
     parent_node: str | None = None

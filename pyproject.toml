@@ -32,9 +32,6 @@ where = ["."]
 include = ["tactics", "tactics.*"]
 namespaces = false
 
-[tool.setuptools.package-data]
-tactics = ["py.typed"]
-
 [tool.black]
 line-length = 100
 

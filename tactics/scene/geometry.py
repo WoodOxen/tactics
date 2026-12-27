@@ -13,6 +13,8 @@ from shapely.ops import substring
 from trimesh.visual import TextureVisuals
 from trimesh.visual.material import PBRMaterial
 
+from tactics.asset.objects.binding import fallback_dimensions
+
 if TYPE_CHECKING:
     from tactics2d.map.element import Map
     from tactics2d.participant.element import ParticipantBase
@@ -100,15 +102,9 @@ def map_surfaces(map_: Map) -> Iterator[tuple[str, Any, str, Polygon, trimesh.Tr
 
 
 def participant_mesh(participant: ParticipantBase) -> trimesh.Trimesh:
-    """Extrude a local footprint from z=0 with +x forward and +z up.
-
-    Missing height uses 1.5 m, or 3 m for trucks and buses. Missing car
-    dimensions use 4.5 by 1.9 m. These visual defaults never update the source.
-    """
+    """Extrude a local footprint from z=0 with +x forward and +z up."""
     shape = getattr(participant, "geometry", None)
-    height_m = getattr(participant, "height", None)
-    if height_m is None:
-        height_m = 3.0 if getattr(participant, "type_", None) in {"truck", "bus"} else 1.5
+    length_m, width_m, height_m = fallback_dimensions(participant)
     if not np.isfinite(height_m) or height_m <= 0:
         raise ValueError(f"Invalid height for participant {participant.id_!r}")
 
@@ -118,9 +114,7 @@ def participant_mesh(participant: ParticipantBase) -> trimesh.Trimesh:
         mesh = trimesh.creation.cylinder(radius=shape, height=height_m)
         mesh.apply_translation([0, 0, height_m / 2])
     elif shape is None:
-        length_m = getattr(participant, "length", None)
-        width_m = getattr(participant, "width", None)
-        size = (4.5 if length_m is None else length_m, 1.9 if width_m is None else width_m)
+        size = (length_m, width_m)
         if not np.isfinite(size).all() or min(size) <= 0:
             raise ValueError(f"Invalid dimensions for participant {participant.id_!r}")
         mesh = trimesh.creation.box(extents=(*size, height_m))
