@@ -3,7 +3,7 @@
 # ======================================================
 
 .VSCodeCounter/
-
+.DS_Store
 Docs/Doxygen/html
 
 # ======================================================
@@ -484,3 +484,7 @@ FodyWeavers.xsd
 
 # JetBrains Rider
 *.sln.iml
+
+# Source meshes for the two archived road scenes
+!Tactics/Assets/Art/Models/Road/RaceArea04/RaceArea04_289.obj
+!Tactics/Assets/Art/Models/Road/RaceArea05/RaceArea05_332.obj
