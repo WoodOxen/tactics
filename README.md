@@ -8,7 +8,7 @@ The first working path is **read-only replay**. It supports metric maps, exact-t
 
 ## Try it
 
-With Python 3.10 or later, from a checkout of `main`, run
+With Python 3.10 or later, from a checkout of `master`, run
 
 ```sh
 python -m pip install .
@@ -50,9 +50,11 @@ The software package excludes training data, model weights and training code. [A
 
 ## Development
 
+Use `master` for the Python mainline and `dev` for ongoing integration. The [Unity archive](https://github.com/WoodOxen/tactics/tree/legacy/unity) is independent of the Python package.
+
 ```sh
 python -m pip install -e .
 python -m unittest discover -s tests -v
 ```
 
-CI builds a wheel, tests the installed package and runs the example. For a small checkout use `git clone --branch main --single-branch https://github.com/WoodOxen/tactics.git`. The [legacy branches and missing road assets](https://github.com/WoodOxen/tactics/blob/legacy/unity/UNITY.md) are documented separately.
+CI builds a wheel, tests the installed package and runs the example. For a small checkout use `git clone --branch master --single-branch https://github.com/WoodOxen/tactics.git`. The [legacy branches and missing road assets](https://github.com/WoodOxen/tactics/blob/legacy/unity/UNITY.md) are documented separately.

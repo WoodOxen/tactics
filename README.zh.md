@@ -6,10 +6,12 @@ Tactics 是一个面向自动驾驶研究的 Python 仿真器。它接收带有�
 
 ## 本地运行
 
-使用 Python 3.10 或更高版本。只需 Python 主线时，可以单独检出 `main`，避免下载旧 Unity 工程。
+Python 主线使用 `master`，开发与联调使用 `dev`。Unity 版本保留在 `legacy/unity`。
+
+使用 Python 3.10 或更高版本。只需 Python 主线时，可以单独检出 `master`，避免下载旧 Unity 工程。
 
 ```sh
-git clone --branch main --single-branch https://github.com/WoodOxen/tactics.git
+git clone --branch master --single-branch https://github.com/WoodOxen/tactics.git
 cd tactics
 python -m pip install .
 python examples/replay.py
