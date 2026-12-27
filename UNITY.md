@@ -1,6 +1,6 @@
 # Tactics Unity archive
 
-This branch preserves the Unity simulator. For the Python simulator and current development, see [main](https://github.com/WoodOxen/tactics/tree/main).
+This branch preserves the Unity simulator. For the Python simulator and current development, see [master](https://github.com/WoodOxen/tactics/tree/master).
 
 ## Open the project
 

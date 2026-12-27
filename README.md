@@ -1,4 +1,4 @@
-> **Unity archive** · [Integration notes and missing road meshes](UNITY.md) · [Python simulator](https://github.com/WoodOxen/tactics/tree/main)
+> **Unity archive** · [Integration notes and missing road meshes](UNITY.md) · [Python simulator](https://github.com/WoodOxen/tactics/tree/master)
 
 # TACTICS
 
