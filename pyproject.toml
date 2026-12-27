@@ -8,23 +8,39 @@ version = "0.1.0.dev0"
 description = "Traffic scene replay and simulation interfaces for autonomous driving research"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = [
+    "numpy>=1.21",
+    "Pillow",
+    "trimesh==5.2.6",
+]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
     "Programming Language :: Python :: 3 :: Only",
 ]
+
+[project.optional-dependencies]
+opengl = ["moderngl>=5.12,<6"]
+raycasting = ["open3d-cpu==0.20.0"]
+scene = ["shapely>=2.0.7", "mapbox-earcut==2.0.0"]
 
 [project.urls]
 Repository = "https://github.com/WoodOxen/tactics"
 Issues = "https://github.com/WoodOxen/tactics/issues"
 
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["."]
 include = ["tactics", "tactics.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
 tactics = ["py.typed"]
+
+[tool.black]
+line-length = 100
+
+[tool.isort]
+profile = "black"
+line_length = 100
 
 [tool.ruff]
 line-length = 100
