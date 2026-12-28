@@ -17,6 +17,8 @@ from numpy.typing import ArrayLike
 
 from tactics.backend import Raycaster
 from tactics.scene import SceneFrame
+from tactics.scene.labels import _semantic_name
+from tactics.scene.lod import BeamGrid
 
 from .base import SensorMount
 
@@ -109,6 +111,7 @@ class Lidar(SensorMount):
     semantic_reflectance: Mapping[str, float] = field(default_factory=lambda: _REFLECTANCE.copy())
     material_reflectance: Mapping[str, float] = field(default_factory=dict)
     _directions: np.ndarray = field(init=False, repr=False)
+    _grid: BeamGrid = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         SensorMount.__post_init__(self)
@@ -145,13 +148,23 @@ class Lidar(SensorMount):
         local[..., 2] = np.sin(elevation)
         local.setflags(write=False)
         object.__setattr__(self, "_directions", local)
+        grid = BeamGrid(self.pose, self.azimuth_rad, self.elevation_rad, self.max_range_m)
+        object.__setattr__(self, "_grid", grid)
+
+    def _prepare_view(self, scene):
+        if type(self) is Lidar and self.parent_node is None:
+            return self._grid, None
+        pose = self.world_pose(scene)
+        return self._grid._at_pose(pose), pose if type(self) is Lidar else None
 
     def capture(self, scene: SceneFrame) -> LidarScan:
         """Measure a 3D frame without advancing traffic or changing its geometry."""
+        return self._capture_at(scene, self.world_pose(scene))
+
+    def _capture_at(self, scene, pose):
         world = scene.scene_3d
         if world is None:
             raise ValueError("Request a 3D frame with Scene.update(..., build_3d=True)")
-        pose = self.world_pose(scene)
         directions = self._directions @ pose[:3, :3].T
         origins = np.broadcast_to(pose[:3, 3], directions.shape)
         hits = self.backend.trace(world, origins, directions, self.max_range_m)
@@ -162,13 +175,17 @@ class Lidar(SensorMount):
         in_range = geometric & (ranges >= self.min_range_m)
 
         reflectance = self.semantic_reflectance
+        semantics = [_semantic_name(part.semantic) for part in hits.parts]
         coefficients = np.array(
             [
                 self.material_reflectance.get(
                     part.material_role,
-                    reflectance.get(part.semantic, reflectance["unknown"]),
+                    reflectance.get(
+                        part.source_semantic or part.semantic,
+                        reflectance.get(name, reflectance["unknown"]),
+                    ),
                 )
-                for part in hits.parts
+                for part, name in zip(hits.parts, semantics, strict=True)
             ]
         )
         cosine = np.abs(np.einsum("...i,...i->...", hits.normals, directions))
@@ -194,10 +211,8 @@ class Lidar(SensorMount):
         points = np.full(directions.shape, np.nan)
         points[detected] = pose[:3, 3] + directions[detected] * ranges[detected, None]
 
-        def labels(key):
-            values = np.asarray([getattr(part, key) for part in hits.parts], dtype=str)[
-                hits.part_indices
-            ]
+        def _labels(names):
+            values = np.asarray(names, dtype=str)[hits.part_indices]
             values[~detected] = ""
             return values
 
@@ -209,7 +224,7 @@ class Lidar(SensorMount):
             intensities=intensity,
             geometric_hits=geometric,
             detected=detected,
-            semantic=labels("semantic"),
-            instance=labels("instance_id"),
-            part_id=labels("part_id"),
+            semantic=_labels(semantics),
+            instance=_labels([part.instance_id for part in hits.parts]),
+            part_id=_labels([part.part_id for part in hits.parts]),
         )

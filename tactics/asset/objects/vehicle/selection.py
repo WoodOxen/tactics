@@ -74,6 +74,24 @@ def select(
     return min(scores)[2] if scores else None
 
 
-def default_dimensions(kind: str | None) -> tuple[float, float, float]:
-    """Length, width and height in metres for coarse visual geometry."""
-    return 4.5, 1.9, 3.0 if kind in {"truck", "bus"} else 1.5
+_TALL = {"truck", "bus", "trailer", "truck_bus"}
+_CARS = {"vehicle", "car", "sedan", "van", "suv", "sports_coupe", "pickup", "minivan"}
+
+
+def _is_car(kind: str) -> bool:
+    return kind in _CARS or kind.endswith("_car")
+
+
+def _is_vehicle_type(kind: str) -> bool:
+    """Classify a road vehicle without widening catalogue matching rules."""
+    return kind in _TALL or _is_car(kind) or kind in {"motorcycle", "moped"}
+
+
+def default_dimensions(kind: str | None) -> tuple[float, float, float] | None:
+    """Supply visual dimensions in metres only for four-wheeled vehicles."""
+    kind = (kind or "").lower()
+    if kind in _TALL:
+        return 4.5, 1.9, 3.0
+    if _is_car(kind):
+        return 4.5, 1.9, 1.5
+    return None

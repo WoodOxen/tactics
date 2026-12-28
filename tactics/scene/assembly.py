@@ -2,25 +2,23 @@
 
 from __future__ import annotations
 
-from collections import Counter
-from collections.abc import Mapping, Sequence
-from copy import deepcopy
+from dataclasses import dataclass, replace
 from math import isfinite
 from numbers import Real
-from typing import TYPE_CHECKING, Any
-from urllib.parse import quote
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+from . import graph, lod
+from .labels import _instance_id, _semantic_name
 
 if TYPE_CHECKING:
     import trimesh
     from shapely import STRtree
-    from tactics2d.participant.element import ParticipantBase
-    from tactics2d.participant.trajectory import State
 
     from tactics.asset.objects.binding import BoundTemplate
 
-    from .scene import Scene
+    from .scene import Scene, SceneFrame
 
 
 def participant_node(participant_id: int | str) -> str:
@@ -28,151 +26,233 @@ def participant_node(participant_id: int | str) -> str:
     return _instance_id("participants", participant_id)
 
 
+@dataclass(frozen=True, slots=True)
+class GeometryChanges:
+    """Changes since this Scene's last successful 3D sample, by instance node.
+
+    Revisions are local to one Scene and count geometry versions, not time steps.
+    The first version includes the entire static layer. Dynamic roots appear in
+    added, updated or removed. lod_changed identifies static replacements.
+    """
+
+    revision: int
+    static_revision: int
+    added: tuple[str, ...]
+    updated: tuple[str, ...]
+    removed: tuple[str, ...]
+    lod_changed: tuple[str, ...]
+
+
 class SceneAssembler:
-    """Reuse static geometry, fallback meshes and bound models across frames of one scene."""
+    """Keep the master layout, selected static layer and latest 3D snapshot only."""
 
     def __init__(self) -> None:
-        self._static_3d: trimesh.Scene | None = None
+        self._master: trimesh.Scene | None = None
+        self._static: trimesh.Scene | None = None
+        self._levels: tuple[int, ...] = ()
+        self._instances: dict[str, graph.Instance] = {}
+        self._world: trimesh.Scene | None = None
+        self._revision = self._static_revision = 0
         self._placement_index: STRtree | None = None
         self._fallback_meshes: dict[tuple, trimesh.Trimesh] = {}
         self._models: dict[str, BoundTemplate] = {}
+        self._progress = {}
+        self._variants: list[tuple[str, str, tuple[int, ...]]] = []
+        self._lod_roots: tuple[str, ...] = ()
+        self._corners: np.ndarray | None = None
 
     def _build_static(self, scene: Scene) -> None:
         import trimesh
         from shapely import STRtree, union_all
 
-        from .geometry import map_surfaces
+        from .surfaces import _add_map
 
-        static = trimesh.Scene()
+        static = trimesh.Scene(metadata={"tactics": {"episode_id": scene.episode_id}})
         for group in ("map", "static", "participants"):
             static.graph.update(frame_to=group)
-        roads = []
-        counts = Counter()
-        if scene.map_ is not None:
-            for kind, source, semantic, polygon, mesh in map_surfaces(scene.map_):
-                instance = _instance_id(f"map/{kind}", source)
-                part = str(counts[instance])
-                counts[instance] += 1
-                node = f"{instance}/{part}"
-                info = dict(
-                    instance_id=instance, part_id=part, source_2d_id=source, semantic=semantic
-                )
-                static.add_geometry(
-                    mesh,
-                    node_name=node,
-                    geom_name=node,
-                    parent_node_name="map",
-                    metadata={"tactics": info},
-                )
-                if scene.placements and semantic == "road":
-                    roads.append(polygon)
+        roads = _add_map(static, scene.map_) if scene.map_ is not None else []
 
-        footprints = []
+        footprints, variants, boxes = [], [], []
         if scene.placements:
             from tactics2d.geometry.spatial import oriented_box
 
             road = union_all(roads)
             for placement in scene.placements:
                 root = _instance_id("static", placement.placement_id)
-                if not placement.placement_id or root in static.graph.nodes:
-                    raise ValueError(f"Empty or duplicate placement ID: {placement.placement_id!r}")
                 pose = _pose(placement.position_m, placement.yaw_rad)
                 template = scene.assets.load(placement.asset)
                 length, width, _ = template.metadata["tactics"]["dimensions_m"]
                 footprint = oriented_box(*placement.position_m, placement.yaw_rad, length, width)
                 clearance = placement.minimum_road_clearance_m
-                if not isfinite(clearance) or clearance < 0:
-                    raise ValueError(f"Invalid road clearance for {root}")
                 if roads and (footprint.intersects(road) or footprint.distance(road) < clearance):
                     raise ValueError(f"{root} is too close to a road")
-                if any(footprint.intersects(other) for other in footprints):
-                    raise ValueError(f"{root} overlaps another placement")
                 footprints.append(footprint)
-                _place_template(static, root, pose, template)
+                graph._place_template(static, root, pose, template)
+                levels = template.metadata["tactics"].get("available_lods", (0,))
+                if len(levels) > 1:
+                    # The master bounds enclose every variant, in the same local axes.
+                    corners = trimesh.bounds.corners(template.bounds)
+                    boxes.append(trimesh.transform_points(corners, pose))
+                    variants.append((root, placement.asset, levels))
 
-        self._placement_index = STRtree(footprints) if footprints else None
-        self._static_3d = static
+            index = STRtree(footprints)
+            # Keep each pair once, excluding self hits. Report the first placement
+            # that intersects an earlier one, regardless of spatial query order.
+            i, j = index.query(footprints, predicate="intersects")
+            conflicts = i[i > j]
+            if conflicts.size:
+                root = _instance_id("static", scene.placements[conflicts.min()].placement_id)
+                raise ValueError(f"{root} overlaps another placement")
+            self._placement_index = index
+        self._variants = variants
+        self._lod_roots = tuple(root for root, _, _ in variants)
+        self._corners = np.asarray(boxes) if boxes else None
+        self._levels = (0,) * len(variants)
+        self._master = self._static = static
 
-    def build(
-        self,
-        scene: Scene,
-        active: Sequence[tuple[ParticipantBase, State]],
-        keys: Mapping[Any, str | None],
-    ) -> trimesh.Scene:
+    def _select_static(self, scene, frame, world, resolve_views):
+        """Resolve mounts on current poses, then replace only changed placements."""
+        if self._corners is None:
+            return self._static, (), ()
+        views = resolve_views(replace(frame, scene_3d=world)) if resolve_views is not None else ()
+        requested = lod.select_levels(self._corners, views)
+        levels = tuple(
+            lod.available_level(available, level)
+            for (_, _, available), level in zip(self._variants, requested, strict=True)
+        )
+        if levels == self._levels:
+            return self._static, levels, ()
+
+        changed = [
+            (root, key, level)
+            for (root, key, _), level, old in zip(self._variants, levels, self._levels, strict=True)
+            if level != old
+        ]
+        roots = tuple(root for root, _, _ in changed)
+        if not any(levels):
+            return self._master, levels, roots
+
+        replacements = (
+            (root, level, scene.assets.load(key, lod=level)) for root, key, level in changed
+        )
+        return graph._select_meshes(self._master, self._static, replacements), levels, roots
+
+    def _instance(self, scene, root, actor, state, key, progress):
+        """Track part motion separately, even at a repeated root pose."""
         import trimesh
 
         from tactics.asset.objects.binding import bind_dynamic
 
-        from ._pose import heading_rad, past_poses
         from .geometry import participant_mesh
+        from .pose import _heading_rad, _part_transforms
 
-        if self._static_3d is None:
-            self._build_static(scene)
+        shape = getattr(actor, "geometry", None)
+        dimensions = tuple(getattr(actor, a, None) for a in ("length", "width", "height"))
+        yaw = _heading_rad(state)
+        if yaw is None:
+            if not isinstance(shape, Real) and (shape is not None or dimensions[0] is not None):
+                raise ValueError(f"Missing heading for {root}")
+            yaw = 0.0
+        pose = (*state.location, yaw)
+        previous = self._instances.get(root)
+        moved = previous is None or previous.pose != pose
+        matrix = _pose(pose[:2], yaw) if moved else previous._root_matrix(root)
+        if self._placement_index is not None:
+            footprint = _traffic_footprint(actor, state, matrix)
+            hits = self._placement_index.query(footprint, predicate="intersects")
+            if hits.size:
+                placement = scene.placements[hits.min()]
+                raise ValueError(f"Placement {placement.placement_id} overlaps {root}")
 
-        # Scene.copy() duplicates all meshes and textures. Only copy the graph.
-        result = trimesh.Scene(graph=self._static_3d.graph.copy())
-        result.geometry.update(self._static_3d.geometry)
-        result.metadata["tactics"] = {"episode_id": scene.episode_id}
-        for actor, state in active:
-            pid = actor.id_
-            root = participant_node(pid)
-            shape = getattr(actor, "geometry", None)
-            dimensions = tuple(getattr(actor, a, None) for a in ("length", "width", "height"))
-            yaw = heading_rad(state)
-            if yaw is None:
-                if not isinstance(shape, Real) and (shape is not None or dimensions[0] is not None):
-                    raise ValueError(f"Missing heading for {root}")
-                yaw = 0.0
-            pose = _pose(state.location, yaw)
-            if self._placement_index is not None:
-                footprint = _traffic_footprint(actor, state, pose)
-                hits = self._placement_index.query(footprint, predicate="intersects")
-                if hits.size:
-                    placement = scene.placements[hits.min()]
-                    raise ValueError(f"Placement {placement.placement_id} overlaps {root}")
-
-            key = keys[pid]
-            if key is None:
-                kind = getattr(actor, "type_", None)
-                mesh_key = (shape, dimensions, kind)
-                if mesh_key not in self._fallback_meshes:
-                    self._fallback_meshes[mesh_key] = participant_mesh(actor)
-                info = dict(
-                    instance_id=root,
-                    source_2d_id=pid,
-                    asset_key=None,
-                    part_id="body",
-                    semantic=kind or type(actor).__name__.lower(),
-                )
-                result.add_geometry(
-                    self._fallback_meshes[mesh_key],
-                    node_name=root,
-                    geom_name=root,
-                    parent_node_name="participants",
-                    transform=pose,
-                    metadata={"tactics": info},
-                )
-                continue
-
+        overrides = {}
+        if key is None:
+            kind = getattr(actor, "type_", None) or type(actor).__name__.lower()
+            semantic = _semantic_name(kind)
+            # Equal semantic classes can still have different inferred heights.
+            mesh_key = (shape, dimensions, kind)
+            layout = (None, mesh_key, semantic)
+        else:
             if key not in self._models:
                 self._models[key] = bind_dynamic(scene.assets.load(key))
             model = self._models[key]
-            template = model.template
-            nominal = template.metadata["tactics"]["dimensions_m"]
+            nominal = model.template.metadata["tactics"]["dimensions_m"]
             scale = tuple(
                 1.0 if value is None else value / size
                 for value, size in zip(dimensions, nominal, strict=True)
             )
             if not all(isfinite(s) and s > 0 for s in scale):
                 raise ValueError(f"Invalid dimensions for {root}")
-            overrides = model.local_transforms(scale, past_poses(actor, state))
-            _place_template(result, root, pose, template, pid, scale, overrides)
+            if model.transforms is not None:
+                overrides, progress[root] = _part_transforms(
+                    model, scale, actor, state, pose, self._progress.get(root)
+                )
+            layout = (key, scale, tuple(overrides))
+
+        if previous is not None and previous.layout == layout:
+            return previous._reposition(root, pose, matrix, overrides)
+
+        source = trimesh.Scene(base_frame="participants")
+        if key is None:
+            if mesh_key not in self._fallback_meshes:
+                self._fallback_meshes[mesh_key] = participant_mesh(actor)
+            info = dict(
+                instance_id=root,
+                source_2d_id=actor.id_,
+                asset_key=None,
+                part_id="body",
+                semantic=semantic,
+                source_semantic=kind,
+            )
+            source.add_geometry(
+                self._fallback_meshes[mesh_key],
+                node_name=root,
+                geom_name=root,
+                transform=matrix,
+                metadata={"tactics": info},
+            )
+        else:
+            graph._place_template(source, root, matrix, model.template, actor.id_, scale, overrides)
+        return graph.Instance(layout, pose, source, source.graph.transforms.edge_data)
+
+    def build(self, scene: Scene, frame: SceneFrame, resolve_views=None) -> SceneFrame:
+        """Publish a new geometry version only after all poses and levels succeed."""
+        if self._master is None:
+            self._build_static(scene)
+
+        previous = self._instances
+        instances = {}
+        progress = {}
+        for actor, state in frame.participant_states:
+            root = participant_node(actor.id_)
+            instances[root] = self._instance(
+                scene, root, actor, state, frame.asset_keys[actor.id_], progress
+            )
+
+        added = tuple(root for root in instances if root not in previous)
+        removed = tuple(root for root in previous if root not in instances)
+        updated = tuple(
+            root for root in instances if root in previous and instances[root] is not previous[root]
+        )
+        # Preserve source order even when the same IDs arrive in a different order.
+        world = self._world
+        if world is None or updated or tuple(instances) != tuple(previous):
+            world = graph._compose(self._static, instances.values()) if instances else self._static
+        static, levels, changed = self._select_static(scene, frame, world, resolve_views)
+        if changed:
+            world = graph._compose(static, instances.values()) if instances else static
+
+        revision = self._revision + int(world is not self._world)
+        static_revision = self._static_revision + int(self._world is None or bool(changed))
+        changes = GeometryChanges(revision, static_revision, added, updated, removed, changed)
+        world = graph._publish(
+            world, self._world, changes, self._lod_roots, self._corners, instances
+        )
+        result = replace(frame, scene_3d=world, geometry_changes=changes)
+        self._world, self._instances = world, instances
+        self._progress = progress
+        self._static, self._levels = static, levels
+        self._revision, self._static_revision = revision, static_revision
         return result
-
-
-def _instance_id(group, source):
-    # Keep integer 8 distinct from string "8", even in a string-only scene graph.
-    return f"{group}/{type(source).__name__}:{quote(str(source), safe='')}"
 
 
 def _pose(xy, yaw):
@@ -202,39 +282,3 @@ def _traffic_footprint(actor, state, pose):
         center, radius = shape
         return Point(center).buffer(radius)
     return Polygon(shape) if isinstance(shape, LinearRing) else shape
-
-
-def _place_template(scene, root, pose, template, pid=None, scale=(1.0, 1.0, 1.0), overrides=None):
-    """Mount a centred, ground-level template without editing any shared node."""
-    spec = template.metadata["tactics"]
-    info = dict(
-        instance_id=root,
-        source_2d_id=pid,
-        asset_key=spec["key"],
-        revision=spec["revision"],
-        scale=scale,
-    )
-    scene.graph.update(
-        frame_from=root.partition("/")[0], frame_to=root, matrix=pose, metadata={"tactics": info}
-    )
-    base = template.graph.base_frame
-    sizing = np.diag((*scale, 1.0))
-    for parent, child, edge in template.graph.to_edgelist():
-        local = np.asarray(edge["matrix"])
-        if overrides and child in overrides:
-            local = overrides[child]
-        elif parent == base:
-            local = sizing @ local
-        edge["matrix"] = local
-        if "geometry" in edge:
-            name = edge["geometry"]
-            key = f"asset/{spec['revision']}/{name}"
-            scene.geometry[key] = template.geometry[name]
-            edge["geometry"] = key
-        edge["metadata"] = deepcopy(edge.get("metadata", {}))
-        edge["metadata"].setdefault("tactics", {})["instance_id"] = root
-        scene.graph.update(
-            frame_from=root if parent == base else f"{root}/{parent}",
-            frame_to=f"{root}/{child}",
-            **edge,
-        )

@@ -79,26 +79,37 @@ def _features(map_):
             yield "roadline", key, semantic, ribbon, z_m
 
 
-def map_surfaces(map_: Map) -> Iterator[tuple[str, Any, str, Polygon, trimesh.Trimesh]]:
-    """Yield kind, native ID, semantic, XY polygon and world mesh for each surface.
-
-    UVs repeat every metre in world XY. Split invalid boundaries for display only,
-    retaining all polygonal parts and holes without editing the Tactics2D map.
-    """
+def _map_polygons(map_):
+    """Repair only the display polygons. Preserve native keys, holes and disconnected parts."""
     for kind, key, semantic, shape, z_m in _features(map_):
         parts = list(_polygons(shape if shape.is_valid else make_valid(shape)))
         if not parts:
             raise ValueError(f"No usable surface for {kind} {key!r}")
         for polygon in parts:
-            xy, faces = trimesh.creation.triangulate_polygon(polygon, engine="earcut")
-            vertices = np.column_stack((xy, np.full(len(xy), z_m)))
-            mesh = trimesh.Trimesh(vertices, faces, process=False, visual=_visual(semantic, xy))
-            # Nearly collinear buffer joins can leave triangles with zero normals.
-            mesh.update_faces(mesh.face_normals[:, 2] != 0)
-            mesh.remove_unreferenced_vertices()
-            if mesh.is_empty:
-                raise ValueError(f"No usable triangles for {kind} {key!r}")
-            yield kind, key, semantic, polygon, mesh
+            yield (kind, key, semantic), polygon, z_m
+
+
+def _surface_mesh(polygon, z_m, semantic, source):
+    xy, faces = trimesh.creation.triangulate_polygon(polygon, engine="earcut")
+    vertices = np.column_stack((xy, np.full(len(xy), z_m)))
+    mesh = trimesh.Trimesh(vertices, faces, process=False, visual=_visual(semantic, xy))
+    # Nearly collinear buffer joins can leave triangles with zero normals.
+    mesh.update_faces(mesh.face_normals[:, 2] != 0)
+    mesh.remove_unreferenced_vertices()
+    if mesh.is_empty:
+        raise ValueError(f"No usable triangles for {source}")
+    return mesh
+
+
+def map_surfaces(map_: Map) -> Iterator[tuple[str, Any, str, Polygon, trimesh.Trimesh]]:
+    """Yield each source feature before visible-surface partitioning.
+
+    Return kind, native ID, semantic, XY polygon and world mesh. UVs repeat
+    every metre in world XY. The source Tactics2D map remains unchanged.
+    """
+    for (kind, key, semantic), polygon, z_m in _map_polygons(map_):
+        mesh = _surface_mesh(polygon, z_m, semantic, f"{kind} {key!r}")
+        yield kind, key, semantic, polygon, mesh
 
 
 def participant_mesh(participant: ParticipantBase) -> trimesh.Trimesh:

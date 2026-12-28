@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
@@ -18,12 +18,17 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class RayPart:
-    """Identity and surface labels of a placed part, shared by rays that hit it."""
+    """Identity and surface labels shared by rays hitting one part.
+
+    A fallback body can retain its original subtype in source_semantic for
+    explicit material responses, even when multiple subtypes share a class.
+    """
 
     instance_id: str | int = ""
     part_id: str = ""
     semantic: str = "unknown"
     material_role: str | None = None
+    source_semantic: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True, eq=False)

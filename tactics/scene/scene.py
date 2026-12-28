@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Container, Mapping, Sequence, Set
+from dataclasses import dataclass, field, replace
+from math import isfinite
+from numbers import Integral, Real
 from operator import index
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
-from .assembly import SceneAssembler
+from .assembly import GeometryChanges, SceneAssembler
 from .environment import Environment
 
 if TYPE_CHECKING:
@@ -18,6 +20,15 @@ if TYPE_CHECKING:
     from tactics2d.participant.trajectory import State
 
     from tactics.asset import AssetRegistry
+
+_RGB = tuple[float, float, float]
+_Appearance = Mapping[str, Mapping[str, tuple[_RGB, _RGB]]]
+
+
+def _timestamp(value: int) -> int:
+    if isinstance(value, bool):
+        raise TypeError("timestamp_ms must be an integer")
+    return index(value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +41,30 @@ class StaticAssetPlacement:
     yaw_rad: float = 0.0
     minimum_road_clearance_m: float = 0.5
 
+    def __post_init__(self) -> None:
+        for name in ("placement_id", "asset"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name}: expected a non-empty string")
+        if isinstance(self.position_m, (Mapping, Set, str, bytes)):
+            raise ValueError("position_m: expected two ordered coordinates")
+        try:
+            x, y = self.position_m
+        except (ValueError, TypeError) as exc:
+            raise ValueError("position_m: expected two coordinates") from exc
+        for name, values in (
+            ("position_m", (x, y)),
+            ("yaw_rad", (self.yaw_rad,)),
+            ("minimum_road_clearance_m", (self.minimum_road_clearance_m,)),
+        ):
+            if any(
+                isinstance(v, bool) or not isinstance(v, Real) or not isfinite(v) for v in values
+            ):
+                raise ValueError(f"{name}: expected finite numbers")
+        if self.minimum_road_clearance_m < 0:
+            raise ValueError("minimum_road_clearance_m: negative road clearance")
+        object.__setattr__(self, "position_m", (x, y))
+
 
 @dataclass(frozen=True, slots=True)
 class SceneFrame:
@@ -37,8 +72,9 @@ class SceneFrame:
 
     The map, participants and states are borrowed from Tactics2D. Treat them
     as read-only. Asset keys cover only active IDs and may be unknown.
-    scene_3d, when requested, has independent transforms in map metres (+Z up)
-    and shares read-only geometry, UVs and materials with other frames.
+    scene_3d is a read-only snapshot in map metres (+Z up). Unchanged geometry
+    can share the entire graph across timestamps. geometry_changes describes
+    the transition from the previous successful 3D sample of the same Scene.
     """
 
     timestamp_ms: int
@@ -47,10 +83,61 @@ class SceneFrame:
     environment: Environment
     map_: Map | None
     scene_3d: trimesh.Scene | None = None
+    geometry_changes: GeometryChanges | None = None
+    _appearance: _Appearance = field(
+        default_factory=lambda: MappingProxyType({}), kw_only=True, repr=False
+    )
+
+    @property
+    def appearance(self) -> _Appearance:
+        """Read-only (linear RGB tint, emission) pairs by instance key and geometry node."""
+        return self._appearance
+
+    def with_appearance(
+        self,
+        instance_id: str,
+        *,
+        tint: _RGB | None = None,
+        emission: Mapping[str, _RGB] | None = None,
+    ) -> SceneFrame:
+        """Replace one instance's overrides on a new frame sharing the same geometry.
+
+        Use participant_node(id) or the instance key from a camera catalogue.
+        Tint multiplies linear RGB by factors in [0, 1] on instance_tint materials.
+        Emission adds nonnegative linear RGB by material role after shading.
+        Omit both arguments to restore the template appearance on this instance.
+        """
+        from tactics.asset.material import _instance_colors
+
+        from .graph import _geometry_nodes
+
+        world = self.scene_3d
+        if world is None:
+            raise ValueError("Appearance requires a 3D frame")
+        if not isinstance(instance_id, str) or not instance_id:
+            raise ValueError("Expected a non-empty instance key")
+        nodes = world.graph.transforms.node_data
+        parts = (
+            (node, world.geometry[nodes[node]["geometry"]], info.get("material_role"))
+            for node, info in _geometry_nodes(world)
+            if (info.get("instance_id") or str(node)) == instance_id
+        )
+        colors = _instance_colors(parts, instance_id, tint, emission)
+        appearances = dict(self.appearance)
+        if colors:
+            appearances[instance_id] = colors
+        else:
+            appearances.pop(instance_id, None)
+        return replace(self, _appearance=MappingProxyType(appearances))
 
 
 class Scene:
-    """Bind assets once per native ID. Use a new scene for each map or episode."""
+    """Bind assets once per native ID. Use a new scene for each map or episode.
+
+    Consecutive 3D samples reuse motion accumulated from the preceding trajectory.
+    For corrections to older history use Tactics2D's trajectory.replace_states()
+    so a revised trajectory is distinguishable from an append.
+    """
 
     def __init__(
         self,
@@ -61,6 +148,10 @@ class Scene:
         map_: Map | None = None,
         placements: Sequence[StaticAssetPlacement] = (),
     ) -> None:
+        if not isinstance(episode_id, str) or not episode_id.strip():
+            raise ValueError("Expected a non-empty episode ID")
+        if isinstance(seed, bool) or not isinstance(seed, Integral) or seed < 0:
+            raise ValueError("seed: expected a non-negative integer")
         self._assets = assets
         self._episode_id = episode_id
         self._seed = seed
@@ -69,6 +160,14 @@ class Scene:
         self._placements = tuple(placements)
         if self._placements and assets is None:
             raise ValueError("Static placements require an asset registry")
+        seen = set()
+        for i, placement in enumerate(self._placements):
+            name, key = placement.placement_id, placement.asset
+            if name in seen:
+                raise ValueError(f"placements[{i}].placement_id: duplicate ID {name!r}")
+            seen.add(name)
+            if isinstance(assets, Container) and key not in assets:
+                raise ValueError(f"placements[{i}].asset: unknown asset {key!r}")
         self._assembler = SceneAssembler()
         self.frame: SceneFrame | None = None
 
@@ -111,9 +210,11 @@ class Scene:
         Set build_3d=True to load bound templates and build geometry once for
         all views. The default only resolves keys and needs no geometry files.
         """
-        if isinstance(timestamp_ms, bool):
-            raise TypeError("timestamp_ms must be an integer")
-        timestamp_ms = index(timestamp_ms)
+        return self._update(participants, timestamp_ms, environment, build_3d)
+
+    def _update(self, participants, timestamp_ms, environment, build_3d, resolve_views=None):
+        """Resolve capture geometry before publishing the frame and new bindings."""
+        timestamp_ms = _timestamp(timestamp_ms)
 
         active = []
         for participant_id, participant in participants.items():
@@ -137,10 +238,16 @@ class Scene:
             else:
                 keys[pid] = self._assets.resolve(self._episode_id, participant, self._seed)
 
-        scene_3d = None
+        frame = SceneFrame(
+            timestamp_ms=timestamp_ms,
+            participant_states=tuple(active),
+            asset_keys=MappingProxyType(keys),
+            environment=environment,
+            map_=self._map,
+        )
         if build_3d:
             try:
-                scene_3d = self._assembler.build(self, active, keys)
+                frame = self._assembler.build(self, frame, resolve_views)
             except ModuleNotFoundError as error:
                 if error.name in {"trimesh", "shapely", "mapbox_earcut"}:
                     raise ImportError("Install tactics[scene] to build 3D scenes") from error
@@ -149,14 +256,6 @@ class Scene:
                         "Static placements require Tactics2D on the import path"
                     ) from error
                 raise
-        frame = SceneFrame(
-            timestamp_ms=timestamp_ms,
-            participant_states=tuple(active),
-            asset_keys=MappingProxyType(keys),
-            environment=environment,
-            map_=self._map,
-            scene_3d=scene_3d,
-        )
         if self._assets is not None:
             self._bindings.update(keys)
         self.frame = frame

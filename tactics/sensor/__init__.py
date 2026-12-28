@@ -2,6 +2,7 @@
 
 from .base import Sensor, SensorMount
 from .camera import Camera, CameraObservation, PinholeCamera
+from .correspondence import SurfaceCorrespondence, Visibility, match_surfaces
 from .lidar import Lidar, LidarScan
 
 __all__ = [
@@ -12,4 +13,7 @@ __all__ = [
     "PinholeCamera",
     "Sensor",
     "SensorMount",
+    "SurfaceCorrespondence",
+    "Visibility",
+    "match_surfaces",
 ]

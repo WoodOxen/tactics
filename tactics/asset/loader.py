@@ -10,13 +10,20 @@ from copy import deepcopy
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
+from zipfile import BadZipFile
 
 import numpy as np
 import trimesh
 from PIL import Image
 
 from .material import bind_materials
-from .validation import read_admission, read_verified, validate_geometry
+from .validation import (
+    read_admission,
+    read_verified,
+    validate_geometry,
+    validate_lod_arrays,
+    validate_lod_records,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +55,66 @@ def read_catalog(path: str | Path) -> dict[str, CatalogEntry]:
         report = read_admission(directory, key, manifest)
         entries[key] = CatalogEntry(directory, manifest, report, hashlib.sha256(data).hexdigest())
     return entries
+
+
+def read_lods(
+    path: Path, source_sha256: str, entry: CatalogEntry | None = None
+) -> dict[int, tuple[Path, dict]]:
+    """Index optional, source-bound mesh replacements without opening their arrays."""
+    if entry is not None and "lods" in entry.manifest:
+        return validate_lod_records(entry.directory, entry.manifest["lods"])
+    sidecar = path.with_suffix(".lod.json").resolve()
+    root = entry.directory if entry is not None else path.parent.resolve()
+    if not sidecar.is_relative_to(root):
+        raise ValueError(f"LOD sidecar outside {root}: {sidecar}")
+    if not sidecar.exists():
+        return {}
+    doc = json.loads(sidecar.read_bytes())
+    if not isinstance(doc, dict) or doc.get("source_sha256") != source_sha256:
+        raise ValueError(f"LOD source checksum mismatch: {sidecar}")
+    return validate_lod_records(sidecar.parent, doc.get("lods"))
+
+
+def load_lod(base: trimesh.Scene, level: int, directory: Path, record: dict) -> trimesh.Scene:
+    """Replace only reduced primitives in their original local coordinate frames."""
+    data = read_verified(directory, record)
+    scene = trimesh.Scene(graph=base.graph.copy(), metadata=deepcopy(base.metadata))
+    scene.metadata["tactics"].update(lod=level, lod_sha256=record["sha256"])
+    scene.geometry.update(base.geometry)
+    try:
+        arrays = np.load(BytesIO(data), allow_pickle=False)
+        if not isinstance(arrays, np.lib.npyio.NpzFile):
+            raise ValueError("Expected a NumPy archive")
+        with arrays:
+            unused = set(arrays.files)
+            if not unused or len(unused) != len(arrays.files):
+                raise ValueError("Empty or duplicate array names")
+            for i, (name, mesh) in enumerate(base.geometry.items()):
+                if f"v{i}" not in unused:
+                    continue
+                keys = "vfn" if getattr(mesh.visual, "uv", None) is None else "vfnu"
+                part = {k: arrays[f"{k}{i}"] for k in keys}
+                unused.difference_update(f"{k}{i}" for k in keys)
+                validate_lod_arrays(mesh, part)
+                visual = None
+                if mesh.visual.kind == "texture":
+                    visual = trimesh.visual.TextureVisuals(
+                        uv=part.get("u"), material=mesh.visual.material
+                    )
+                scene.geometry[name] = trimesh.Trimesh(
+                    vertices=part["v"],
+                    faces=part["f"],
+                    vertex_normals=part["n"],
+                    visual=visual,
+                    metadata=deepcopy(mesh.metadata),
+                    process=False,
+                )
+            if unused:
+                raise ValueError(f"Unexpected arrays: {sorted(unused)}")
+        validate_geometry(scene)
+    except (ValueError, KeyError, EOFError, BadZipFile) as exc:
+        raise ValueError(f"Invalid LOD {level} in {directory / record['path']}: {exc}") from exc
+    return scene
 
 
 def _decode(stream: BytesIO, *, require_uv: bool = False) -> trimesh.Scene:
@@ -104,11 +171,13 @@ def load_glb(
     )
 
     revision = hashlib.sha256(data)
+    source_sha256 = revision.hexdigest()
     revision.update(f"{up_axis}:{float(metres_per_unit)}".encode())
     scene.metadata["tactics"] = dict(
         key=path.stem,
         asset_id=path.stem,
         source=str(path),
+        source_sha256=source_sha256,
         revision=revision.hexdigest(),
         dimensions_m=(bounds[1] - bounds[0]).tolist(),
     )
@@ -130,6 +199,7 @@ def load_pack(key: str, entry: CatalogEntry, images: dict[str, Image.Image]) -> 
         "key": key,
         "asset_id": manifest.get("id", manifest["target_asset_id"]),
         "revision": entry.revision,
+        "source_sha256": manifest["geometry"]["sha256"],
         "target_asset_id": manifest["target_asset_id"],
         "dimensions_m": manifest["bbox"],
         "source": manifest.get("source", manifest.get("generator")),

@@ -1,14 +1,15 @@
 """Lighting and atmospheric conditions shared by the sensors of a scene."""
 
 from dataclasses import dataclass
-from math import isfinite, pi
+from math import cos, isfinite, pi, sin
 
 
 @dataclass(frozen=True, slots=True)
 class Environment:
     """Solar angles in radians and one-way fog extinction in inverse metres.
 
-    Azimuth is counterclockwise from map +x. Zero extinction means clear air.
+    Azimuth is counterclockwise from map +X. Elevation is above the horizon.
+    Leave both angles unknown for unlit RGB. Zero extinction means clear air.
     """
 
     sun_azimuth_rad: float | None = None
@@ -24,3 +25,12 @@ class Environment:
             raise ValueError("Sun azimuth must be finite")
         if self.sun_elevation_rad is not None and not -pi / 2 <= self.sun_elevation_rad <= pi / 2:
             raise ValueError("Sun elevation must be between -pi/2 and pi/2")
+
+    @property
+    def sun_direction(self) -> tuple[float, float, float] | None:
+        """Unit vector from a surface towards the sun in map coordinates, if known."""
+        azimuth, elevation = self.sun_azimuth_rad, self.sun_elevation_rad
+        if azimuth is None or elevation is None:
+            return None
+        horizontal = cos(elevation)
+        return horizontal * cos(azimuth), horizontal * sin(azimuth), sin(elevation)

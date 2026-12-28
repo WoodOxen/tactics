@@ -40,7 +40,7 @@ def group_wheels(scene: trimesh.Scene, anchors: list[dict], *, max_steer_deg: fl
     parts = []
     unused = set(pivots)
     for _, node, edge in scene.graph.to_edgelist():
-        metadata = edge.get("metadata", {})
+        metadata = edge.get("metadata") or {}
         part = metadata.get("tactics", {})
         if part.get("semantic") != "wheel":
             continue
@@ -91,11 +91,11 @@ def prepare_wheels(template: trimesh.Scene) -> trimesh.Scene:
     result = template
     edges = template.graph.to_edgelist()
     for base, hub, pivot in edges:
-        wheel = pivot.get("metadata", {}).get("tactics", {})
+        wheel = (pivot.get("metadata") or {}).get("tactics", {})
         if base != template.graph.base_frame or not is_hub(wheel):
             continue
         parts = [e for e in edges if e[0] == hub]
-        if len(parts) != 1:
+        if len(parts) != 1 or "geometry" not in parts[0][2]:
             continue
         _, node, part = parts[0]
         name = part["geometry"]

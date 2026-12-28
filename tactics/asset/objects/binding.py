@@ -51,16 +51,37 @@ def prepare_template(template: trimesh.Scene, entry: CatalogEntry) -> None:
         vehicle_template.prepare(template, entry.manifest, entry.report)
 
 
+def _object_semantic(kind: str) -> str:
+    """Resolve known participant types while preserving arbitrary user labels."""
+    name = kind.lower()
+    if selection._is_vehicle_type(name):
+        return "vehicle"
+    if name in {"cyclist", "cycle", "bicycle"}:
+        return "bicycle"
+    if name in {
+        "pedestrian",
+        "adult_male",
+        "adult_female",
+        "children_six_year_old",
+        "children_ten_year_old",
+    }:
+        return "pedestrian"
+    return kind
+
+
 def fallback_dimensions(
     participant: ParticipantBase,
 ) -> tuple[float | None, float | None, float]:
-    """Respect measured geometry. Use legacy box defaults only for missing visual dimensions."""
+    """Keep measured dimensions. Unclassified shapes use a metre per missing axis."""
     length = getattr(participant, "length", None)
     width = getattr(participant, "width", None)
     height = getattr(participant, "height", None)
     box = getattr(participant, "geometry", None) is None
     if height is None or (box and (length is None or width is None)):
-        x, y, z = selection.default_dimensions(getattr(participant, "type_", None))
+        # A recorded Vehicle may have neither a subtype nor a measured height.
+        kind = getattr(participant, "type_", None) or type(participant).__name__.lower()
+        defaults = selection.default_dimensions(kind)
+        x, y, z = defaults or (1.0, 1.0, 1.0)
         if box:
             length = x if length is None else length
             width = y if width is None else width
@@ -73,13 +94,7 @@ class BoundTemplate:
     """Share a prepared template and its optional pose evaluator across instances."""
 
     template: trimesh.Scene
-    transforms: (
-        Callable[
-            [trimesh.Scene, tuple[float, float, float], Iterable[tuple[float, float, float]]],
-            dict[str, np.ndarray],
-        ]
-        | None
-    ) = None
+    transforms: Callable[..., tuple[dict[str, np.ndarray], Any]] | None = None
 
     def local_transforms(
         self, scale: tuple[float, float, float], poses: Iterable[tuple[float, float, float]]
@@ -87,11 +102,12 @@ class BoundTemplate:
         """Override only the local matrices affected by part motion."""
         if self.transforms is None:
             return {}
-        return self.transforms(self.template, scale, poses)
+        return self.transforms(scale, poses, None)[0]
 
 
 def bind_dynamic(template: trimesh.Scene) -> BoundTemplate:
     """Choose the evaluator once per shared dynamic model. Rigid models need no history."""
     if vehicle_template.has_rig(template):
-        return BoundTemplate(vehicle_template.prepare_wheels(template), motion.local_transforms)
+        prepared = vehicle_template.prepare_wheels(template)
+        return BoundTemplate(prepared, motion.WheelRig(prepared)._advance)
     return BoundTemplate(template)

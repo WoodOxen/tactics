@@ -7,7 +7,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from tactics.scene import SceneFrame
-from tactics.scene._pose import rigid_pose
+from tactics.scene.pose import _rigid_pose
 
 Observation = TypeVar("Observation", covariant=True)
 
@@ -34,9 +34,9 @@ class SensorMount:
     parent_node: str | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.sensor_id, str) or not self.sensor_id:
+        if not isinstance(self.sensor_id, str) or not self.sensor_id.strip():
             raise ValueError("A sensor requires a non-empty sensor ID")
-        object.__setattr__(self, "pose", rigid_pose(self.pose))
+        object.__setattr__(self, "pose", _rigid_pose(self.pose))
 
     def world_pose(self, scene: SceneFrame) -> np.ndarray:
         """Resolve the sensor-to-world transform using only this frame."""
@@ -47,4 +47,4 @@ class SensorMount:
             raise ValueError("Request a 3D frame with Scene.update(..., build_3d=True)")
         if self.parent_node not in world.graph.nodes:
             raise ValueError(f"Sensor parent node {self.parent_node!r} is absent from the frame")
-        return rigid_pose(world.graph[self.parent_node][0] @ self.pose)
+        return _rigid_pose(world.graph[self.parent_node][0] @ self.pose)
