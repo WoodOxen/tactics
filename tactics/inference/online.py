@@ -32,7 +32,7 @@ def _enhance(models, shot):
     """Keep the original pixels and any previously published model outputs intact."""
     if not models:
         return MappingProxyType({})
-    from tactics.sensor import CameraObservation
+    from tactics.sensors import CameraObservation
 
     # A recorded participant or map can expose samples beyond the current time.
     # Plugins receive the committed geometry, bindings and weather only.

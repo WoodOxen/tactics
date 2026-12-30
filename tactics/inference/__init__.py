@@ -2,7 +2,7 @@
 
 from typing import Literal, Protocol, TypeVar
 
-from tactics.scene import SceneFrame
+from tactics.scenes import SceneFrame
 
 Image = TypeVar("Image")
 
